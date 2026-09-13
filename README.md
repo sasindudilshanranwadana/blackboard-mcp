@@ -11,6 +11,21 @@
   <img src="https://img.shields.io/badge/platforms-Claude%20%7C%20Cursor%20%7C%20Windsurf%20%7C%20Zed%20%7C%20Cline%20%7C%20Continue%20%7C%20Codex%20%7C%20Gemini-blueviolet?style=flat-square" alt="Supported platforms">
 </p>
 
+
+<p align="center">
+  <a href="https://github.com/sasindudilshanranwadana/blackboard-mcp/stargazers">
+    <img src="https://img.shields.io/github/stars/sasindudilshanranwadana/blackboard-mcp?style=social" alt="GitHub Stars">
+  </a>
+  &nbsp;
+  <a href="https://smithery.ai/server/@sasindudilshanranwadana/blackboard-mcp">
+    <img src="https://smithery.ai/badge/@sasindudilshanranwadana/blackboard-mcp" alt="Smithery Badge">
+  </a>
+</p>
+
+<p align="center">
+  <b>⭐ If this saves you time, please star the repo — it really helps!</b>
+</p>
+
 <p align="center">
   <b>Talk to your university Blackboard in plain English — through any AI assistant.</b><br>
   Works with <em>any</em> university that uses Blackboard Learn (Ultra or Classic).
@@ -300,3 +315,14 @@ MIT — see [LICENSE](LICENSE).
   <a href="https://github.com/sasindudilshanranwadana/blackboard-mcp/issues">Report an Issue</a> · 
   <a href="https://github.com/sasindudilshanranwadana/blackboard-mcp/discussions">Discussions</a>
 </p>
+
+<!-- Verified for deployment with FastMCP -->
+<!-- Tier check 3 -->
+
+---
+
+### Support & Community
+
+If you find this project useful, you can support continuous development:
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Donate-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/sasiverse)
