@@ -89,6 +89,29 @@ def _course_url(course_id: str) -> str:
     return f"{settings.base_url}/ultra/courses/{course_id}/cl/outline"
 
 
+def _normalize_assignment_status(status: str | None, score: float | None = None) -> str:
+    """Map Blackboard status variants to stable student-facing values."""
+    compact = re.sub(r"[^a-z]", "", (status or "").casefold())
+    if score is not None or compact in {"graded", "completed", "complete"}:
+        return "graded"
+    if compact in {
+        "needsgrading",
+        "submitted",
+        "attempted",
+        "inprogress",
+        "pending",
+        "pendinggrading",
+    }:
+        return "submitted"
+    if compact in {"late", "pastdue"}:
+        return "late"
+    if compact in {"exempt", "exempted"}:
+        return "exempt"
+    if compact in {"needssubmission", "notsubmitted", "notattempted", "unsubmitted"}:
+        return "not_submitted"
+    return "unknown"
+
+
 # ──────────────────────────────────────────────
 #  BlackboardClient
 # ──────────────────────────────────────────────
@@ -430,6 +453,7 @@ class BlackboardClient:
                     course_id=course_id,
                     course_name=course_name,
                     title=item.get("title") or "Untitled",
+                    content_id=item.get("id") or None,
                     due_date=due_date,
                     description=_html_to_text(item.get("body", "")),
                     url=url,
@@ -439,10 +463,40 @@ class BlackboardClient:
             assignments = await self._assignments_from_gradebook(course_id, course_name)
 
         cal_assignments = await self._assignments_from_calendar(course_id, course_name)
-        existing_titles = {a.title.lower() for a in assignments}
-        for ca in cal_assignments:
-            if ca.title.lower() not in existing_titles:
-                assignments.append(ca)
+        by_key = {
+            (a.title.casefold().strip(), a.due_date): a
+            for a in assignments
+        }
+        for calendar_assignment in cal_assignments:
+            key = (calendar_assignment.title.casefold().strip(), calendar_assignment.due_date)
+            existing = by_key.get(key)
+            if existing:
+                if not existing.url:
+                    existing.url = calendar_assignment.url
+            else:
+                assignments.append(calendar_assignment)
+                by_key[key] = calendar_assignment
+
+        grades = await self.get_grades(course_id)
+        grades_by_id = {grade.column_id: grade for grade in grades if grade.column_id}
+        grades_by_content_id = {
+            grade.content_id: grade for grade in grades if grade.content_id
+        }
+        grades_by_title = {grade.column_name.casefold().strip(): grade for grade in grades}
+        for assignment in assignments:
+            grade = (
+                grades_by_id.get(assignment.id)
+                or grades_by_content_id.get(assignment.content_id)
+                or grades_by_title.get(assignment.title.casefold().strip())
+            )
+            if not grade:
+                continue
+            assignment.score = grade.score
+            if assignment.max_score is None:
+                assignment.max_score = grade.max_score
+            assignment.status = _normalize_assignment_status(grade.status, grade.score)
+            if not assignment.url:
+                assignment.url = grade.url
 
         return assignments
 
@@ -489,6 +543,7 @@ class BlackboardClient:
                 course_id=course_id,
                 course_name=course_name,
                 title=col.get("name") or "Untitled",
+                content_id=col.get("contentId"),
                 due_date=_parse_bb_datetime(col.get("due")),
                 max_score=col.get("points"),
             )
@@ -504,19 +559,40 @@ class BlackboardClient:
         if not profile or profile.id == "unknown":
             return await self._scrape_grades(course_id)
 
-        data = await self._api_get(f"/courses/{course_id}/gradebook/users/{profile.id}")
+        data, columns_data = await asyncio.gather(
+            self._api_get(f"/courses/{course_id}/gradebook/users/{profile.id}"),
+            self._api_get(
+                f"/courses/{course_id}/gradebook/columns",
+                params={"limit": 100},
+            ),
+        )
 
         if data and "results" in data:
+            columns = {
+                column.get("id"): column
+                for column in (columns_data or {}).get("results", [])
+                if column.get("id")
+            } if isinstance(columns_data, dict) else {}
             grades = []
             for item in data["results"]:
                 col_id = item.get("columnId", "")
-                col_name = item.get("columnName") or col_id or "Unknown"
+                column = columns.get(col_id, {})
+                col_name = item.get("columnName") or column.get("name") or col_id or "Unknown"
+                handler = column.get("contentHandler")
+                url = (
+                    urljoin(settings.base_url, handler.get("url", ""))
+                    if isinstance(handler, dict) and handler.get("url")
+                    else None
+                )
                 grades.append(GradeEntry(
+                    column_id=col_id or None,
+                    content_id=column.get("contentId"),
                     column_name=col_name,
                     score=item.get("score"),
-                    max_score=item.get("possible"),
+                    max_score=item.get("possible") if item.get("possible") is not None else column.get("points"),
                     status=item.get("status"),
                     feedback=_html_to_text(item.get("feedback", "")),
+                    url=url,
                 ))
             return grades
 

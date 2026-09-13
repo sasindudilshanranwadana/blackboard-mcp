@@ -52,12 +52,33 @@ class Announcement(BaseModel):
     modified: datetime | None = None
 
 
+class AnnouncementResult(BaseModel):
+    """An announcement record returned by an MCP tool."""
+    announcement_id: str
+    course_id: str
+    course_name: str
+    title: str
+    body: str
+    creator: str | None = None
+    created_at: str | None = None
+    modified_at: str | None = None
+
+
+class AnnouncementsResult(BaseModel):
+    """Structured result for announcement queries."""
+    items: list[AnnouncementResult] = Field(default_factory=list)
+    count: int = 0
+    timezone: str = "UTC"
+    error: str | None = None
+
+
 class Assignment(BaseModel):
     """An assignment or assessment item in a course."""
     id: str
     course_id: str
     course_name: str
     title: str
+    content_id: str | None = None
     due_date: datetime | None = None
     max_score: float | None = None
     score: float | None = None
@@ -66,13 +87,57 @@ class Assignment(BaseModel):
     url: str | None = None
 
 
+class AssignmentResult(BaseModel):
+    """An assignment record returned by an MCP tool."""
+    assignment_id: str
+    content_id: str | None = None
+    course_id: str
+    course_name: str
+    title: str
+    due_at: str | None = None
+    due_at_utc: str | None = None
+    timezone: str = "UTC"
+    status: str
+    requires_action: bool
+    max_score: float | None = None
+    score: float | None = None
+    description: str | None = None
+    url: str | None = None
+
+
+class AssignmentsResult(BaseModel):
+    """Structured result for assignment and due-date queries."""
+    items: list[AssignmentResult] = Field(default_factory=list)
+    count: int = 0
+    total: int = 0
+    limit: int = 20
+    offset: int = 0
+    has_more: bool = False
+    timezone: str = "UTC"
+    error: str | None = None
+
+
+class ConnectionStatus(BaseModel):
+    """Lightweight Blackboard configuration and session health result."""
+    configured: bool
+    session_active: bool
+    base_url: str | None = None
+    interface: str | None = None
+    timezone: str = "UTC"
+    account_name: str | None = None
+    error: str | None = None
+
+
 class GradeEntry(BaseModel):
     """A single row in a course gradebook."""
+    column_id: str | None = None
+    content_id: str | None = None
     column_name: str
     score: float | None = None
     max_score: float | None = None
     status: str | None = None
     feedback: str | None = None
+    url: str | None = None
 
     @property
     def percentage(self) -> float | None:
