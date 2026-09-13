@@ -293,7 +293,7 @@ async def do_test() -> bool:
 
     client = BlackboardClient()
     client._cookies = auth_module.load_cached_cookies() or {}
-    client._build_client()
+    await client._build_client()
 
     profile = await client.get_user_profile()
     if profile:
