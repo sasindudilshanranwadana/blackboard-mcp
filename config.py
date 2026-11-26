@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     # Set to true to suppress the browser window during auto-login (Keychain mode).
     headless: bool = True
 
+    # IANA timezone used for student-facing due dates and calendar-day labels.
+    timezone: str = "UTC"
+
     def is_configured(self) -> bool:
         """Return True if a Blackboard URL has been set."""
         return bool(self.base_url and self.base_url.startswith("http"))

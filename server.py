@@ -18,8 +18,9 @@ from __future__ import annotations
 import asyncio
 import re
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -30,7 +31,15 @@ from blackboard.auth import (
     clear_cookie_cache,
     interactive_login,
 )
-from blackboard.client import BlackboardClient
+from blackboard.client import BlackboardClient, _normalize_assignment_status
+from blackboard.models import (
+    AnnouncementResult,
+    AnnouncementsResult,
+    Assignment,
+    AssignmentResult,
+    AssignmentsResult,
+    ConnectionStatus,
+)
 
 # ──────────────────────────────────────────────
 #  Version & auto-update
@@ -85,6 +94,7 @@ _client_lock = asyncio.Lock()
 
 async def get_client() -> BlackboardClient:
     """Return the shared BlackboardClient, initialising it on first call."""
+    from blackboard import auth
     from blackboard.auth import NotConfiguredError as _NCE
     from config import settings as _s
     if not _s.is_configured():
@@ -94,6 +104,15 @@ async def get_client() -> BlackboardClient:
         if _client is None:
             _client = BlackboardClient()
             await _client.initialize()
+        else:
+            if not _client._cookies or not await _client._check_session():
+                cached = auth.load_cached_cookies()
+                if cached and cached != _client._cookies:
+                    _client._cookies = cached
+                    await _client._build_client()
+                if not await _client._check_session():
+                    _client = BlackboardClient()
+                    await _client.initialize()
     return _client
 
 
@@ -122,43 +141,120 @@ _NOT_CONFIGURED = (
 #  Formatting helpers
 # ──────────────────────────────────────────────
 
-def _fmt_dt(dt: datetime | None, show_relative: bool = False) -> str:
+def _get_timezone(timezone_name: str | None = None) -> ZoneInfo:
+    from config import settings
+
+    name = timezone_name or settings.timezone or "UTC"
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Unknown IANA timezone: {name}") from exc
+
+
+def _fmt_dt(
+    dt: datetime | None,
+    show_relative: bool = False,
+    timezone_name: str | None = None,
+    now: datetime | None = None,
+) -> str:
     if dt is None:
         return "No date"
-    s = dt.strftime("%a %d %b %Y, %I:%M %p %Z")
+    zone = _get_timezone(timezone_name)
+    local_dt = dt.astimezone(zone)
+    s = local_dt.strftime("%a %d %b %Y, %I:%M %p %Z")
     if show_relative:
-        now = datetime.now(timezone.utc)
-        diff = dt - now
-        days = diff.days
-        if days < 0:
+        current = (now or datetime.now(timezone.utc)).astimezone(zone)
+        diff = local_dt - current
+        calendar_days = (local_dt.date() - current.date()).days
+        if diff.total_seconds() < 0:
             s += "  _(overdue)_"
-        elif days == 0:
+        elif calendar_days == 0:
             s += "  🔴 **DUE TODAY**"
-        elif days == 1:
+        elif calendar_days == 1:
             s += "  🔴 **DUE TOMORROW**"
-        elif days <= 3:
-            s += f"  🟠 _(in {days} days)_"
-        elif days <= 7:
-            s += f"  🟡 _(in {days} days)_"
+        elif calendar_days <= 3:
+            s += f"  🟠 _(in {calendar_days} days)_"
+        elif calendar_days <= 7:
+            s += f"  🟡 _(in {calendar_days} days)_"
         else:
-            s += f"  🟢 _(in {days} days)_"
+            s += f"  🟢 _(in {calendar_days} days)_"
     return s
 
 
-def _urgency_emoji(dt: datetime | None) -> str:
+def _urgency_emoji(
+    dt: datetime | None,
+    timezone_name: str | None = None,
+    now: datetime | None = None,
+) -> str:
     if dt is None:
         return "⚪"
-    now = datetime.now(timezone.utc)
-    diff = (dt - now).days
-    if diff < 0:
+    zone = _get_timezone(timezone_name)
+    local_dt = dt.astimezone(zone)
+    current = (now or datetime.now(timezone.utc)).astimezone(zone)
+    seconds = (local_dt - current).total_seconds()
+    calendar_days = (local_dt.date() - current.date()).days
+    if seconds < 0:
         return "⚫"
-    if diff <= 1:
+    if calendar_days <= 1:
         return "🔴"
-    if diff <= 3:
+    if calendar_days <= 3:
         return "🟠"
-    if diff <= 7:
+    if calendar_days <= 7:
         return "🟡"
     return "🟢"
+
+
+def _dedupe_announcements(announcements):
+    """Return announcements once, preferring Blackboard IDs as stable keys."""
+    unique = []
+    seen_ids = set()
+    seen_fingerprints = set()
+    for announcement in announcements:
+        announcement_id = (announcement.course_id, announcement.id)
+        fingerprint = (
+            announcement.course_id,
+            announcement.title.casefold().strip(),
+            announcement.created,
+            announcement.body.casefold().strip(),
+        )
+        if (
+            (announcement.id and announcement_id in seen_ids)
+            or fingerprint in seen_fingerprints
+        ):
+            continue
+        if announcement.id:
+            seen_ids.add(announcement_id)
+        seen_fingerprints.add(fingerprint)
+        unique.append(announcement)
+    return unique
+
+
+def _assignment_result(assignment: Assignment, zone: ZoneInfo) -> AssignmentResult:
+    """Convert an internal assignment to a stable MCP-facing record."""
+    status = _normalize_assignment_status(assignment.status, assignment.score)
+    return AssignmentResult(
+        assignment_id=assignment.id,
+        content_id=assignment.content_id,
+        course_id=assignment.course_id,
+        course_name=assignment.course_name,
+        title=assignment.title,
+        due_at=assignment.due_date.astimezone(zone).isoformat() if assignment.due_date else None,
+        due_at_utc=assignment.due_date.astimezone(timezone.utc).isoformat() if assignment.due_date else None,
+        timezone=zone.key,
+        status=status,
+        requires_action=status not in {"submitted", "graded", "exempt"},
+        max_score=assignment.max_score,
+        score=assignment.score,
+        description=assignment.description,
+        url=assignment.url,
+    )
+
+
+def _date_boundary(value: str, zone: ZoneInfo, end: bool = False) -> datetime:
+    """Parse a YYYY-MM-DD boundary in the requested local timezone."""
+    parsed = date.fromisoformat(value)
+    boundary_time = time.max if end else time.min
+    return datetime.combine(parsed, boundary_time, tzinfo=zone).astimezone(timezone.utc)
 
 
 # ──────────────────────────────────────────────
@@ -292,6 +388,55 @@ async def get_my_profile() -> str:
     return "\n".join(lines)
 
 
+@mcp.tool(structured_output=True)
+async def get_connection_status() -> ConnectionStatus:
+    """Check Blackboard configuration and session health without triggering login."""
+    from blackboard import auth
+    from config import settings
+
+    if not settings.is_configured():
+        return ConnectionStatus(
+            configured=False,
+            session_active=False,
+            timezone=settings.timezone,
+            error="Blackboard is not configured.",
+        )
+
+    client = _client
+    temporary_client = False
+    if client is None:
+        cookies = auth.load_cached_cookies()
+        if not cookies:
+            return ConnectionStatus(
+                configured=True,
+                session_active=False,
+                base_url=settings.base_url,
+                interface=settings.interface,
+                timezone=settings.timezone,
+                error="No cached Blackboard session was found.",
+            )
+        client = BlackboardClient()
+        client._cookies = cookies
+        await client._build_client()
+        temporary_client = True
+
+    try:
+        active = bool(client._cookies) and await client._check_session()
+        account_name = client._user.full_name if client._user else None
+        return ConnectionStatus(
+            configured=True,
+            session_active=active,
+            base_url=settings.base_url,
+            interface=settings.interface,
+            timezone=settings.timezone,
+            account_name=account_name,
+            error=None if active else "The Blackboard session is expired or unavailable.",
+        )
+    finally:
+        if temporary_client:
+            await client.close()
+
+
 @mcp.tool()
 async def list_courses() -> str:
     """
@@ -372,19 +517,39 @@ async def get_course_details(course_name_or_code: str) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
-async def get_announcements(course_name_or_code: str | None = None, limit: int = 5) -> str:
+@mcp.tool(structured_output=True)
+async def get_announcements(
+    course_name_or_code: str | None = None,
+    limit: int = 5,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    timezone_name: str | None = None,
+) -> AnnouncementsResult:
     """
     Fetch recent announcements from your courses.
 
     Args:
         course_name_or_code: Filter to a specific course (optional). If omitted, fetches from all courses.
-        limit: Max announcements per course (default 5).
+        limit: Maximum announcements returned across all courses (1-100).
+        start_date: Optional local start date in YYYY-MM-DD format.
+        end_date: Optional local end date in YYYY-MM-DD format.
+        timezone_name: Optional IANA timezone for dates and filtering.
     """
+    if not 1 <= limit <= 100:
+        return AnnouncementsResult(error="limit must be between 1 and 100.")
+    try:
+        zone = _get_timezone(timezone_name)
+        start = _date_boundary(start_date, zone) if start_date else None
+        end = _date_boundary(end_date, zone, end=True) if end_date else None
+    except ValueError as exc:
+        return AnnouncementsResult(error=str(exc))
+    if start and end and start > end:
+        return AnnouncementsResult(error="start_date must be on or before end_date.")
+
     try:
         client = await get_client()
     except NotConfiguredError:
-        return _NOT_CONFIGURED
+        return AnnouncementsResult(error="Blackboard is not configured.")
 
     courses = await client.get_courses()
 
@@ -392,47 +557,84 @@ async def get_announcements(course_name_or_code: str | None = None, limit: int =
         query = course_name_or_code.lower()
         courses = [c for c in courses if query in c.name.lower() or query in c.course_id.lower()]
         if not courses:
-            return f"No course found matching **'{course_name_or_code}'**."
+            return AnnouncementsResult(
+                timezone=zone.key,
+                error=f"No course found matching '{course_name_or_code}'.",
+            )
 
-    all_announcements = []
-    for course in courses:
-        anns = await client.get_announcements(course.id, course.name, limit=limit)
-        all_announcements.extend(anns)
+    source_limit = 100 if start_date or end_date else limit
+    announcement_results = await asyncio.gather(
+        *(client.get_announcements(course.id, course.name, limit=source_limit) for course in courses)
+    )
+    all_announcements = _dedupe_announcements([
+        announcement
+        for announcements in announcement_results
+        for announcement in announcements
+    ])
 
-    if not all_announcements:
-        scope = f"**{courses[0].name}**" if len(courses) == 1 else "any of your courses"
-        return f"📭 No announcements found in {scope}."
+    all_announcements = [
+        announcement
+        for announcement in all_announcements
+        if (
+            (start is None or (announcement.created and announcement.created >= start))
+            and (end is None or (announcement.created and announcement.created <= end))
+        )
+    ]
 
     all_announcements.sort(key=lambda a: a.created or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    all_announcements = all_announcements[:limit]
 
-    lines = [f"## 📢 Announcements ({len(all_announcements)} found)", ""]
-    for ann in all_announcements:
-        lines.append(f"### {ann.title}")
-        lines.append(f"**Course:** {ann.course_name}")
-        if ann.created:
-            lines.append(f"**Posted:** {_fmt_dt(ann.created)}")
-        if ann.creator:
-            lines.append(f"**By:** {ann.creator}")
-        if ann.body:
-            body = ann.body[:500] + "…" if len(ann.body) > 500 else ann.body
-            lines.append(f"\n{body}")
-        lines.append("\n---")
+    items = [
+        AnnouncementResult(
+            announcement_id=announcement.id,
+            course_id=announcement.course_id,
+            course_name=announcement.course_name,
+            title=announcement.title,
+            body=announcement.body,
+            creator=announcement.creator,
+            created_at=announcement.created.astimezone(zone).isoformat() if announcement.created else None,
+            modified_at=announcement.modified.astimezone(zone).isoformat() if announcement.modified else None,
+        )
+        for announcement in all_announcements
+    ]
+    return AnnouncementsResult(items=items, count=len(items), timezone=zone.key)
 
-    return "\n".join(lines)
 
-
-@mcp.tool()
-async def get_assignments(course_name_or_code: str | None = None) -> str:
+@mcp.tool(structured_output=True)
+async def get_assignments(
+    course_name_or_code: str | None = None,
+    status: str = "actionable",
+    scope: str = "upcoming",
+    limit: int = 20,
+    offset: int = 0,
+    timezone_name: str | None = None,
+) -> AssignmentsResult:
     """
     List all assignments and assessments across your courses.
 
     Args:
         course_name_or_code: Filter to a specific course (optional).
+        status: "actionable" (default), "completed", or "all".
+        scope: "upcoming" (default), "past", or "all".
+        limit: Maximum records to return (1-100, default 20).
+        offset: Number of matching records to skip for pagination.
+        timezone_name: Optional IANA timezone, such as America/New_York.
     """
+    if status not in {"actionable", "completed", "all"}:
+        return AssignmentsResult(error="status must be actionable, completed, or all.")
+    if scope not in {"upcoming", "past", "all"}:
+        return AssignmentsResult(error="scope must be upcoming, past, or all.")
+    if not 1 <= limit <= 100 or offset < 0:
+        return AssignmentsResult(error="limit must be 1-100 and offset must be non-negative.")
+    try:
+        zone = _get_timezone(timezone_name)
+    except ValueError as exc:
+        return AssignmentsResult(error=str(exc))
+
     try:
         client = await get_client()
     except NotConfiguredError:
-        return _NOT_CONFIGURED
+        return AssignmentsResult(error="Blackboard is not configured.")
 
     courses = await client.get_courses()
 
@@ -440,86 +642,120 @@ async def get_assignments(course_name_or_code: str | None = None) -> str:
         query = course_name_or_code.lower()
         courses = [c for c in courses if query in c.name.lower() or query in c.course_id.lower()]
         if not courses:
-            return f"No course found matching **'{course_name_or_code}'**."
+            return AssignmentsResult(
+                timezone=zone.key,
+                error=f"No course found matching '{course_name_or_code}'.",
+            )
 
-    all_assignments = []
-    for course in courses:
-        assignments = await client.get_assignments(course.id, course.name)
-        all_assignments.extend(assignments)
+    assignment_results = await asyncio.gather(
+        *(client.get_assignments(course.id, course.name) for course in courses)
+    )
+    all_assignments = [
+        assignment
+        for assignments in assignment_results
+        for assignment in assignments
+    ]
 
-    if not all_assignments:
-        return "📭 No assignments found."
+    now = datetime.now(timezone.utc)
+    if status == "actionable":
+        all_assignments = [
+            assignment for assignment in all_assignments
+            if _assignment_result(assignment, zone).requires_action
+        ]
+    elif status == "completed":
+        all_assignments = [
+            assignment for assignment in all_assignments
+            if not _assignment_result(assignment, zone).requires_action
+        ]
+    if scope == "upcoming":
+        all_assignments = [
+            assignment for assignment in all_assignments
+            if assignment.due_date is None or assignment.due_date >= now
+        ]
+    elif scope == "past":
+        all_assignments = [
+            assignment for assignment in all_assignments
+            if assignment.due_date is not None and assignment.due_date < now
+        ]
 
     def sort_key(a):
         return a.due_date if a.due_date else datetime.max.replace(tzinfo=timezone.utc)
 
     all_assignments.sort(key=sort_key)
-
-    lines = [f"## 📝 Assignments ({len(all_assignments)} found)", ""]
-    for a in all_assignments:
-        emoji = _urgency_emoji(a.due_date)
-        lines.append(f"### {emoji} {a.title}")
-        lines.append(f"**Course:** {a.course_name}")
-        lines.append(f"**Due:** {_fmt_dt(a.due_date, show_relative=True)}")
-        if a.max_score is not None:
-            lines.append(f"**Worth:** {a.max_score} marks")
-        if a.status:
-            lines.append(f"**Status:** {a.status.replace('_', ' ').title()}")
-        if a.description:
-            desc = a.description[:300] + "…" if len(a.description) > 300 else a.description
-            lines.append(f"\n_{desc}_")
-        if a.url:
-            lines.append(f"[Open Assignment]({a.url})")
-        lines.append("")
-
-    return "\n".join(lines)
+    total = len(all_assignments)
+    page = all_assignments[offset:offset + limit]
+    items = [_assignment_result(assignment, zone) for assignment in page]
+    return AssignmentsResult(
+        items=items,
+        count=len(items),
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=offset + len(items) < total,
+        timezone=zone.key,
+    )
 
 
-@mcp.tool()
-async def get_due_dates(days_ahead: int = 14) -> str:
+@mcp.tool(structured_output=True)
+async def get_due_dates(
+    days_ahead: int = 14,
+    include_completed: bool = False,
+    limit: int = 20,
+    timezone_name: str | None = None,
+) -> AssignmentsResult:
     """
     Show upcoming assignment due dates across all your courses, sorted by urgency.
 
     Args:
         days_ahead: How many days ahead to look (default 14 = two weeks).
+        include_completed: Include submitted, graded, and exempt work.
+        limit: Maximum due dates to return (1-100, default 20).
+        timezone_name: Optional IANA timezone, such as America/New_York.
     """
+    if days_ahead < 0 or not 1 <= limit <= 100:
+        return AssignmentsResult(error="days_ahead must be non-negative and limit must be 1-100.")
+    try:
+        zone = _get_timezone(timezone_name)
+    except ValueError as exc:
+        return AssignmentsResult(error=str(exc))
+
     try:
         client = await get_client()
     except NotConfiguredError:
-        return _NOT_CONFIGURED
+        return AssignmentsResult(error="Blackboard is not configured.")
 
     courses = await client.get_courses()
-    cutoff = datetime.now(timezone.utc) + timedelta(days=days_ahead)
-
+    now = datetime.now(timezone.utc)
+    cutoff = (now.astimezone(zone) + timedelta(days=days_ahead)).astimezone(timezone.utc)
+    assignment_results = await asyncio.gather(
+        *(client.get_assignments(course.id, course.name) for course in courses)
+    )
     upcoming = []
-    for course in courses:
-        for a in await client.get_assignments(course.id, course.name):
-            # Include overdue, upcoming within window, and undated items
-            if a.due_date is None or a.due_date <= cutoff:
-                upcoming.append(a)
-
-    if not upcoming:
-        return f"🎉 Nothing due in the next {days_ahead} days! Enjoy the break."
+    seen = set()
+    for assignments in assignment_results:
+        for a in assignments:
+            result = _assignment_result(a, zone)
+            if (
+                a.due_date
+                and (now - timedelta(hours=12)) <= a.due_date <= cutoff
+                and (include_completed or result.requires_action)
+            ):
+                key = (a.title, a.due_date, a.course_id)
+                if key not in seen:
+                    seen.add(key)
+                    upcoming.append(a)
 
     upcoming.sort(key=lambda a: a.due_date if a.due_date else datetime.max.replace(tzinfo=timezone.utc))
-
-    lines = [
-        f"## ⏰ Upcoming Due Dates — Next {days_ahead} Days", "",
-        "| Urgency | Assignment | Course | Due Date |",
-        "|---------|-----------|--------|----------|",
-    ]
-    for a in upcoming:
-        emoji = _urgency_emoji(a.due_date)
-        due_str = _fmt_dt(a.due_date) if a.due_date else "_No date set_"
-        title = a.title[:45] + "…" if len(a.title) > 45 else a.title
-        course = a.course_name[:30] + "…" if len(a.course_name) > 30 else a.course_name
-        lines.append(f"| {emoji} | {title} | {course} | {due_str} |")
-
-    lines += [
-        "",
-        "**Key:** 🔴 Due within 24h · 🟠 Within 3 days · 🟡 Within 1 week · 🟢 More than 1 week · ⚫ Overdue",
-    ]
-    return "\n".join(lines)
+    total = len(upcoming)
+    items = [_assignment_result(assignment, zone) for assignment in upcoming[:limit]]
+    return AssignmentsResult(
+        items=items,
+        count=len(items),
+        total=total,
+        limit=limit,
+        has_more=len(items) < total,
+        timezone=zone.key,
+    )
 
 
 @mcp.tool()

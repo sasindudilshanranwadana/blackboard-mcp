@@ -73,12 +73,13 @@ A browser opens, you log in as normal, and you're done. The AI guides you throug
 | Tool | What you can ask |
 |------|-----------------|
 | `connect_blackboard` | *"Connect my Blackboard — my university URL is https://..."* |
+| `get_connection_status` | *"Is my Blackboard session active?"* |
 | `get_my_profile` | *"Who am I logged in as?"* |
 | `list_courses` | *"What courses am I enrolled in?"* |
 | `get_course_details` | *"Tell me about my Software Systems unit"* |
 | `get_announcements` | *"Any new announcements from my lecturers?"* |
-| `get_assignments` | *"List all my assignments"* |
-| `get_due_dates` | *"What's due in the next 2 weeks?"* |
+| `get_assignments` | *"Show my next 20 unsubmitted assignments"* |
+| `get_due_dates` | *"What's still due in the next 2 weeks in America/New_York?"* |
 | `get_grades` | *"What are my current grades?"* |
 | `get_course_content` | *"What content is in my Database course?"* |
 | `summarize_activity` | *"Give me a full catch-up on everything"* |
@@ -111,6 +112,20 @@ A browser opens, you log in as normal, and you're done. The AI guides you throug
 The setup wizard auto-detects your university's interface and handles authentication through a real browser window — no special configuration needed.
 
 > **Built at Charles Darwin University (CDU)** — but designed to work anywhere.
+
+### Timezones, assignment status, and pagination
+
+Due dates are stored internally in UTC and displayed in the configured local timezone. Set an IANA timezone in `.env`, for example:
+
+```dotenv
+BB_TIMEZONE=America/New_York
+```
+
+`get_assignments` defaults to upcoming work that is not submitted, graded, or exempt, with a maximum of 20 records. Use `status="all"`, `scope="all"`, a larger `limit`, and `offset` to inspect the complete gradebook. `get_due_dates` uses the same completion rules and accepts `include_completed=true` when completed work is relevant. Blackboard statuses such as `NeedsGrading` are normalized to `submitted`, so turned-in work does not clutter the default to-do view.
+
+`get_assignments`, `get_due_dates`, `get_announcements`, and `get_connection_status` return structured MCP output rather than Markdown tables. Assignment records preserve full titles and course names and include `assignment_id`, `content_id`, `course_id`, normalized `status`, `requires_action`, local and UTC timestamps, scores, descriptions, and direct links when Blackboard exposes them.
+
+`get_announcements` accepts `start_date` and `end_date` in `YYYY-MM-DD` format, applies those boundaries in `timezone_name`, and deduplicates records by Blackboard ID and content fingerprint. `get_connection_status` checks configuration and session health without opening an interactive login.
 
 ---
 

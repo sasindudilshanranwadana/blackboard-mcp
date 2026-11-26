@@ -12,15 +12,19 @@ Cookies are cached to BB_SESSION_CACHE (default: ~/.bb_mcp_session.json).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import stat
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 from config import settings
 
 try:
-    from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+    from playwright.async_api import BrowserContext, Page, async_playwright
     _PLAYWRIGHT_AVAILABLE = True
 except ImportError:
     _PLAYWRIGHT_AVAILABLE = False
@@ -44,6 +48,7 @@ class LoginTimeoutError(Exception):
 
 KEYRING_SERVICE = "blackboard-mcp"
 CACHE_PATH = Path(settings.session_cache).expanduser()
+PROFILE_ROOT = CACHE_PATH.parent / ".bb_mcp_browser"
 
 LOGGED_IN_SELECTORS = [
     "bb-base-layout",
@@ -70,39 +75,73 @@ LOGIN_URL_PATTERNS = [
     "saml",
     "/cas/",
     "shibboleth",
+    "api-gateway",
 ]
 
 
 def _get_landing_path() -> str:
-    interface = getattr(settings, "interface", "ultra").lower()
-    if interface == "classic":
-        return "/webapps/portal/frameset.jsp"
-    return "/ultra/institution-page"
+    return "/webapps/login/"
+
+
+def _profile_path(base_url: str) -> Path:
+    """Return a stable, origin-scoped browser profile path."""
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    digest = hashlib.sha256(origin.encode("utf-8")).hexdigest()[:16]
+    return PROFILE_ROOT / digest
 
 
 # ──────────────────────────────────────────────
 #  Cookie cache
 # ──────────────────────────────────────────────
 
+def filter_cookies(cookies: dict[str, str]) -> dict[str, str]:
+    bb_keys = {'JSESSIONID', 'BbRouter', 'samlCookie', 'AWSALB', 'AWSALBCORS', 'BbClientCalenderTimeZone', 'XSRF-TOKEN', 's_session_id', 'session_id'}
+    return {k: v for k, v in cookies.items() if k in bb_keys or 'bb' in k.lower() or 'blackboard' in k.lower()}
+
+
 def load_cached_cookies() -> dict[str, str] | None:
     if not CACHE_PATH.exists():
         return None
     try:
+        cache_stat = CACHE_PATH.lstat()
+        if not stat.S_ISREG(cache_stat.st_mode):
+            return None
+        if hasattr(os, "getuid") and cache_stat.st_uid != os.getuid():
+            return None
+        if cache_stat.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+            return None
         data = json.loads(CACHE_PATH.read_text())
         if isinstance(data, dict) and data:
-            return data
+            return filter_cookies(data)
     except Exception:
         pass
     return None
 
 
 def save_cookies(cookies: dict[str, str]) -> None:
+    cookies = filter_cookies(cookies)
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CACHE_PATH.write_text(json.dumps(cookies, indent=2))
+    if CACHE_PATH.is_symlink():
+        raise RuntimeError(f"Refusing to replace symlinked session cache: {CACHE_PATH}")
+
+    temp_path: Path | None = None
     try:
-        CACHE_PATH.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    except Exception:
-        pass
+        file_descriptor, raw_temp_path = tempfile.mkstemp(
+            dir=CACHE_PATH.parent,
+            prefix=f".{CACHE_PATH.name}.",
+        )
+        temp_path = Path(raw_temp_path)
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as cache_file:
+            json.dump(cookies, cache_file, indent=2)
+            cache_file.write("\n")
+            cache_file.flush()
+            os.fsync(cache_file.fileno())
+        os.chmod(temp_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(temp_path, CACHE_PATH)
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
 
 
 def clear_cookie_cache() -> None:
@@ -227,15 +266,16 @@ async def interactive_login(base_url: str | None = None) -> dict[str, str]:
         )
 
     target_url = f"{target_base}{_get_landing_path()}"
+    profile_path = _profile_path(target_base)
+    profile_path.mkdir(parents=True, mode=stat.S_IRWXU, exist_ok=True)
     print(f"\n[auth] Opening browser → {target_url}", file=sys.stderr)
     print("[auth] Log in as you normally would. You have 3 minutes.", file=sys.stderr)
 
     async with async_playwright() as p:
-        browser: Browser = await p.chromium.launch(
+        context: BrowserContext = await p.chromium.launch_persistent_context(
+            str(profile_path),
             headless=False,
             args=["--start-maximized"],
-        )
-        context: BrowserContext = await browser.new_context(
             viewport=None,
             user_agent=(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -243,20 +283,21 @@ async def interactive_login(base_url: str | None = None) -> dict[str, str]:
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
         )
-        page: Page = await context.new_page()
-        await page.goto(target_url, wait_until="domcontentloaded")
+        try:
+            page: Page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(target_url, wait_until="domcontentloaded")
 
-        ok = await _wait_for_login(page, timeout_seconds=180)
-        if not ok:
-            await browser.close()
-            raise LoginTimeoutError(
-                "Login timed out after 3 minutes. Please try again."
-            )
+            ok = await _wait_for_login(page, timeout_seconds=180)
+            if not ok:
+                raise LoginTimeoutError(
+                    "Login timed out after 3 minutes. Please try again."
+                )
 
-        await asyncio.sleep(2.5)
-        cookies_raw = await context.cookies()
-        cookies = {c["name"]: c["value"] for c in cookies_raw}
-        await browser.close()
+            await asyncio.sleep(2.5)
+            cookies_raw = await context.cookies()
+            cookies = {c["name"]: c["value"] for c in cookies_raw}
+        finally:
+            await context.close()
 
     if not cookies:
         raise LoginTimeoutError("No session cookies were captured.")
@@ -270,15 +311,39 @@ async def interactive_login(base_url: str | None = None) -> dict[str, str]:
 #  Main entry point used by the client
 # ──────────────────────────────────────────────
 
+class AuthManager:
+    """Coordinate cached sessions and ensure only one login runs at a time."""
+
+    def __init__(self) -> None:
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[dict[str, str]] | None = None
+
+    async def get_cookies(self, force_refresh: bool = False) -> dict[str, str]:
+        if not settings.is_configured():
+            raise NotConfiguredError(
+                "No Blackboard URL is configured. Please run 'Connect my Blackboard' first."
+            )
+
+        if not force_refresh:
+            cached = load_cached_cookies()
+            if cached:
+                return cached
+
+        async with self._refresh_lock:
+            if self._refresh_task is None or self._refresh_task.done():
+                self._refresh_task = asyncio.create_task(interactive_login())
+            refresh_task = self._refresh_task
+
+        try:
+            return await asyncio.shield(refresh_task)
+        finally:
+            async with self._refresh_lock:
+                if self._refresh_task is refresh_task and refresh_task.done():
+                    self._refresh_task = None
+
+
+_AUTH_MANAGER = AuthManager()
+
+
 async def get_cookies(force_refresh: bool = False) -> dict[str, str]:
-    if not settings.is_configured():
-        raise NotConfiguredError(
-            "No Blackboard URL is configured. Please run 'Connect my Blackboard' first."
-        )
-
-    if not force_refresh:
-        cached = load_cached_cookies()
-        if cached:
-            return cached
-
-    return await interactive_login()
+    return await _AUTH_MANAGER.get_cookies(force_refresh=force_refresh)
